@@ -20,6 +20,8 @@
 // 2. JSON: Verstuurt labels BME_TEMP, BME_HUM, BME_PRESS voor Node-RED verwerking.
 // 3. MQTT: Verbindt met 192.168.1.16 en luistert op topic 'D1Mini/LIVE' voor statuschecks.
 // 4. OTA: Updatebaar via netwerk onder hostname 'D1Mini-Zolder'.
+// 5. CODE OPTIMALISATIES: geen dynamic String in callback, `const char*` topics, unieke MQTT clientID,
+//    reconnect logging, BME280 failsafe restart, standaard VLA payload string met snprintf.
 //*********************************************************************************************
 
 #include <Arduino.h>
@@ -31,36 +33,35 @@
 #include <Wire.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BME280.h>
-#include <ArduinoJson.h> // Vereist versie 5.13.4 in platformio.ini
+#include "secrets.h"
 
 // --- NETWERKINSTELLINGEN ---
-const char* ssid = "WiFi-2.4-4753";
-const char* password = "058899C117";
-const char* mqtt_server = "192.168.1.16";
+const char* ssid = SECRET_SSID;
+const char* password = SECRET_PASS;
+const char* mqtt_server = SECRET_MQTT;
 
 // --- MQTT TOPICS ---
-char* topic_input  = "D1Mini/LIVE"; // Voor inkomende commando's zoals "Live?"
-char* topic_output = "D1Mini/TEXT"; // Waar de sensordata naartoe wordt gestuurd
+const char* topic_input  = "D1Mini/LIVE"; // Voor inkomende commando's zoals "Live?"
+const char* topic_output = "D1Mini/TEXT"; // Waar de sensordata naartoe wordt gestuurd
 
 // --- OBJECTEN ---
 Adafruit_BME280 bme; 
 WiFiClient espClient;
 PubSubClient client(espClient);
 
+char mqttClientId[24];
 unsigned long lastMsg = 0;
 const long interval = 10000; // Meetinterval: elke 10 seconden
+unsigned long lastWifiTry = 0;
+unsigned long lastMqttTry = 0;
 
 // --- FUNCTIE: MQTT CALLBACK ---
 // Deze functie reageert als de broker een bericht stuurt naar 'D1Mini/LIVE'
 void callback(char* topic, byte* payload, unsigned int length) {
-  String message;
-  for (unsigned int i = 0; i < length; i++) {
-    message += (char)payload[i];
-  }
-
-  // Als we "Live?" ontvangen, sturen we direct een teken van leven terug
-  if (message == "Live?") {
+  // Vermijd String-opbouw op ESP8266 om heap-fragmentatie te minimaliseren
+  if (length == 5 && memcmp(payload, "Live?", 5) == 0) {
     client.publish(topic_output, "LIVE OK - BME280 Zolder");
+    Serial.println("MQTT command received: Live?");
   }
 }
 
@@ -69,9 +70,7 @@ void setup_wifi() {
   delay(10);
   WiFi.mode(WIFI_STA); // Zet ESP in Station-modus (client)
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-  }
+  Serial.printf("Verbind met WiFi %s...\n", ssid);
 }
 
 // --- FUNCTIE: OTA SETUP ---
@@ -81,31 +80,45 @@ void setup_ota() {
 }
 
 // --- FUNCTIE: MQTT RECONNECT ---
-// Zorgt voor automatische verbinding met de broker als deze wegvalt
+// Zorgt voor een eenmalige poging tot verbinding met de broker (zonder te blokkeren)
 void reconnect() {
-  while (!client.connected()) {
-    // Probeer te verbinden met ClientID 'D1Mini2'
-    if (client.connect("D1Mini2", "pi", "rpi")) { 
-      client.subscribe(topic_input); // Luister weer naar Live? commando's
-      client.publish(topic_output, "D1Mini BME280 System Online");
-    } else {
-      delay(5000); // Wacht 5 seconden voor de volgende poging
-    }
+  // Probeer de MQTT-verbinding op te bouwen met unieke client-ID
+#if defined(SECRET_MQTT_USER) && defined(SECRET_MQTT_PASS)
+  bool connected = client.connect(mqttClientId, SECRET_MQTT_USER, SECRET_MQTT_PASS);
+#else
+  bool connected = client.connect(mqttClientId);
+#endif
+
+  if (connected) {
+    Serial.println("MQTT connected");
+    client.subscribe(topic_input); // Luister weer naar Live? commando's
+    client.publish(topic_output, "D1Mini BME280 System Online");
+  } else {
+    int state = client.state();
+    Serial.printf("MQTT connect failed, state %d\n", state);
   }
 }
 
 void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.println("Startup D1Mini-Zolder");
+
+  snprintf(mqttClientId, sizeof(mqttClientId), "D1Mini-%X", (unsigned int)ESP.getChipId());
+
   Wire.begin(D2, D1); // SDA = D2, SCL = D1
 
   setup_wifi();
-  setup_ota(); 
+  setup_ota();
   
   client.setServer(mqtt_server, 1883);
   client.setCallback(callback);
 
   // Initialiseer de sensor op I2C adres 0x76
   if (!bme.begin(0x76)) {
-    while (1); // Stop als de sensor niet gevonden wordt
+    Serial.println("Fout: BME280 niet gevonden, herstart in 5s");
+    delay(5000);
+    ESP.restart();
   }
 
   // --- CONFIGURATIE BME280 VOOR ACCURAATHEID ---
@@ -123,12 +136,32 @@ void setup() {
 void loop() {
   ArduinoOTA.handle(); // Controleer op nieuwe firmware updates over WiFi
   
-  if (!client.connected()) {
-    reconnect();
+  unsigned long now = millis();
+
+  // 1. Controleer of WiFi nog verbonden is
+  if (WiFi.status() != WL_CONNECTED) {
+    if (client.connected()) {
+      client.disconnect();
+    }
+    if (now - lastWifiTry > 5000) {
+      lastWifiTry = now;
+      Serial.println("WiFi verbinding weg, probeer opnieuw...");
+      WiFi.begin(ssid, password); // Probeer opnieuw te verbinden
+    }
+    return; // Wacht met de rest van de loop totdat WiFi weer beschikbaar is
   }
+
+  // 2. Controleer of MQTT nog verbonden is
+  if (!client.connected()) {
+    if (now - lastMqttTry > 5000) {
+      lastMqttTry = now;
+      reconnect();
+    }
+    return; // Wacht met de rest van de loop totdat MQTT weer verbonden is
+  }
+  
   client.loop(); // Verwerk MQTT verkeer
 
-  unsigned long now = millis();
   if (now - lastMsg > interval) {
     lastMsg = now;
 
@@ -138,18 +171,14 @@ void loop() {
     float hum  = roundf(bme.readHumidity() * 100) / 100;
     float pres = roundf((bme.readPressure() / 100.0F) * 100) / 100;
 
-    // 2. JSON Object aanmaken (ArduinoJson v5)
-    StaticJsonBuffer<200> JSONbuffer; 
-    JsonObject& root = JSONbuffer.createObject();
-    
-    // Deze labels moeten exact overeenkomen met de 'Data splitter Zolder' in Node-RED
-    root["BME_TEMP"]  = temp; 
-    root["BME_HUM"]   = hum;     
-    root["BME_PRESS"] = pres; 
-
-    // 3. Omzetten naar tekst (char array) en verzenden
-    char buffer[150];
-    root.printTo(buffer, sizeof(buffer));
-    client.publish(topic_output, buffer);
+    // 2. JSON als string (direct zonder ArduinoJson) en verzenden
+    char payload[128];
+    int len = snprintf(payload, sizeof(payload), "{\"BME_TEMP\":%.2f,\"BME_HUM\":%.2f,\"BME_PRESS\":%.2f}", temp, hum, pres);
+    if (len > 0 && len < (int)sizeof(payload)) {
+      client.publish(topic_output, payload);
+      Serial.printf("Publish: %s\n", payload);
+    } else {
+      Serial.println("Fout: payload werd te lang of kon niet geformatteerd worden");
+    }
   }
 }
