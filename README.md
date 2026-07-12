@@ -1,35 +1,74 @@
-# Zolder ESP8266 BME280
+# D1 Mini garagesensor
 
-D1 Mini ESP8266 Zolder is de code voor een ESP8266 module met BME280 in de zolder/attic.
-Het kan OTA geprogrammeerd worden en gebruikt MQTT om data naar een broker te sturen.
-Levenscheck (`Live?`) wordt beantwoord met `LIVE OK - BME280 Zolder`.
+ESP8266 D1 Mini voor het uitlezen van twee garagecontacten, twee DS18B20-temperatuursensoren en een DHT11. De firmware gebruikt de centrale MV_ESP 1.1.0-bibliotheek voor WiFi, MQTT en health-monitoring.
 
-## Functies
-- Meet temperatuur, luchtvochtigheid en luchtdruk via Adafruit BME280.
-- Publiceert JSON op MQTT-topic `D1Mini/TEXT`.
-- Luistert op MQTT-topic `D1Mini/LIVE` voor heartbeat (antwoord `LIVE OK - BME280 Zolder`).
-- Arduino OTA firmware update via netwerk met hostname `D1Mini-Zolder`.
-- Herconnect logica voor WiFi/MQTT met retry interval en reconnect logs.
-- Verhoogde stabiliteit: IIR filter + 16x sampling op druk.
-- Heapvriendelijke callback (geen Arduino String concat voor MQTT payload).
+## Hardware
 
-## Benodigde setup
-- `include/secrets.h` met:
-  - `SECRET_SSID`, `SECRET_PASS`, `SECRET_MQTT`
-  - optioneel: `SECRET_MQTT_USER`, `SECRET_MQTT_PASS`
-- I2C op `D2`=SDA en `D1`=SCL.
+| Functie | Pin |
+|---|---|
+| DHT11 | D1 |
+| Garagecontact Marc (`GDM`) | D5, `INPUT_PULLUP` |
+| Garagecontact Laura (`GDL`) | D6, `INPUT_PULLUP` |
+| Twee DS18B20-sensoren | D4, OneWire |
 
-## Build
-```bash
-pio run
+## Functionaliteit
+
+- Automatische WiFi-reconnect via `MVWiFi`.
+- Automatische MQTT-reconnect en herstel van subscriptions via `MqttManager`.
+- MVHealth met retained online-status en healthdata.
+- Niet-blokkerende planning met `millis()`; sensordata wordt iedere vijf seconden gepubliceerd.
+- Arduino OTA met hostname `D1Mini_garage`.
+- Compatibiliteit met de bestaande MQTT-topics en sensorpayload.
+
+## MQTT
+
+### Bestaande interface
+
+Sensordata en tekstberichten worden gepubliceerd op:
+
+```text
+D1MiniG/TEXT
 ```
 
-## Flash
+De sensor luistert op:
+
+```text
+D1MiniG/LIVE
+```
+
+Een payload `Live?` wordt op `D1MiniG/TEXT` beantwoord met `LIVE OK`. Na elke MQTT-verbinding wordt daar ook `D1Mini active` gepubliceerd.
+
+De sensorpayload blijft exact dit formaat gebruiken:
+
+```json
+{"GDM":0,"GDL":1,"TEMP1":12.34,"TEMP2":13.45,"DHT_HUM":68.00,"DHT_TEMP":14.20}
+```
+
+### MVHealth
+
+| Topic | Gebruik |
+|---|---|
+| `esp/garagesensor/status` | Retained `ONLINE`/`OFFLINE` |
+| `esp/garagesensor/health` | Retained JSON-healthdata |
+| `esp/garagesensor/health/cmd` | Payload `PING` vraagt onmiddellijke healthdata op |
+
+Healthdata wordt bij iedere MQTT-verbinding en daarna om de vijf minuten gepubliceerd.
+
+## Configuratie
+
+Kopieer `include/secrets.h.example` naar `include/secrets.h` en vul de lokale waarden in. `secrets.h` is uitgesloten van Git.
+
+De centrale bibliotheek wordt verwacht in:
+
+```text
+/mnt/data-share/Projects/Framework/MV_ESP
+```
+
+## Build en upload
+
 ```bash
+pio run
 pio run --target upload
 ```
 
-## Verifiëren
-- Serial: 115200 baud.
-- MQTT topic data voorbeeld: `{ "BME_TEMP": 20.87, "BME_HUM": 49.40, "BME_PRESS": 1016.34 }`.
-
+De seriële monitor gebruikt 115200 baud.
